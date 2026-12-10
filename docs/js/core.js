@@ -40,7 +40,7 @@ export async function fetchFuturesPrice(code) {
 // 依商品名稱建議每口乘數（使用者可改）
 export function suggestMultiplier(name) {
   if (!name) return null;
-  if (name.includes('臺指') || name.includes('台指')) return name.includes('微型') ? 10 : name.includes('小型') ? 50 : 200;
+  if (/[臺台](指|股期貨)/.test(name)) return name.includes('微型') ? 10 : name.includes('小型') ? 50 : 200; // 大台（臺股期貨 TX）每點 200
   if (name.includes('小型')) return 100;
   if (name.includes('期貨')) return 2000;
   return null;
