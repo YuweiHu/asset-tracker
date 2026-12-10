@@ -3,8 +3,9 @@ import { kindOf, FINMIND_API, PRICE_LOOKBACK_DAYS, FUT_LOOKBACK_DAYS } from './c
 
 const since = (days) => new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
 
-export async function finmind(params) {
-  const res = await fetch(`${FINMIND_API}?${new URLSearchParams(params)}`);
+// token 只有 Worker 會傳（存成 Worker secret）。前端是公開網站，不帶 token
+export async function finmind(params, token) {
+  const res = await fetch(`${FINMIND_API}?${new URLSearchParams(params)}`, token ? { headers: { Authorization: 'Bearer ' + token } } : undefined);
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const data = await res.json();
   if (data.status && data.status !== 200) throw new Error(data.msg || 'FinMind ' + data.status);
@@ -14,22 +15,22 @@ export async function finmind(params) {
 const byDate = (rows, field) => rows.filter((r) => r[field] > 0).sort((a, b) => String(a.date).localeCompare(String(b.date)));
 
 // 台股：最新收盤與前一交易日收盤（算今日漲跌）
-export async function fetchTwPrice(symbol) {
-  const rows = byDate(await finmind({ dataset: 'TaiwanStockPrice', data_id: symbol, start_date: since(PRICE_LOOKBACK_DAYS) }), 'close');
+export async function fetchTwPrice(symbol, token) {
+  const rows = byDate(await finmind({ dataset: 'TaiwanStockPrice', data_id: symbol, start_date: since(PRICE_LOOKBACK_DAYS) }, token), 'close');
   if (!rows.length) throw new Error('無報價');
   return { price: rows.at(-1).close, prevClose: (rows.at(-2) || rows.at(-1)).close, currency: 'TWD' };
 }
 
 // USD→TWD：台銀即期賣出最新值
-export async function fetchFx() {
-  const rows = byDate(await finmind({ dataset: 'TaiwanExchangeRate', data_id: 'USD', start_date: since(PRICE_LOOKBACK_DAYS) }), 'spot_sell');
+export async function fetchFx(token) {
+  const rows = byDate(await finmind({ dataset: 'TaiwanExchangeRate', data_id: 'USD', start_date: since(PRICE_LOOKBACK_DAYS) }, token), 'spot_sell');
   if (!rows.length) throw new Error('無匯率');
   return rows.at(-1).spot_sell;
 }
 
 // 期貨「近一」：最新交易日中到期月最小的單式合約
-export async function fetchFuturesPrice(code) {
-  const rows = (await finmind({ dataset: 'TaiwanFuturesDaily', data_id: code, start_date: since(FUT_LOOKBACK_DAYS) }))
+export async function fetchFuturesPrice(code, token) {
+  const rows = (await finmind({ dataset: 'TaiwanFuturesDaily', data_id: code, start_date: since(FUT_LOOKBACK_DAYS) }, token))
     .filter((r) => r.close > 0 && !String(r.contract_date).includes('/'));
   if (!rows.length) throw new Error('無期貨報價');
   const date = rows.at(-1).date;
