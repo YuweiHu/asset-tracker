@@ -4,6 +4,7 @@ README.md
 make_icons.py
 _loadtest*
 _calctest*
+tools/
 .DS_Store
 *.log
 
