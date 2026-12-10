@@ -7,12 +7,12 @@ import { yahooQuote } from './quotes.js';
 
 const round2 = (n) => Math.round(n * 100) / 100;
 
-const fetchQuote = (h) =>
-  kindOf(h.type) === 'futures' ? fetchFuturesPrice(h.code) : TYPES[h.type].quote ? yahooQuote(h.symbol) : fetchTwPrice(h.symbol);
+const fetchQuote = (h, token) =>
+  kindOf(h.type) === 'futures' ? fetchFuturesPrice(h.code, token) : TYPES[h.type].quote ? yahooQuote(h.symbol) : fetchTwPrice(h.symbol, token);
 
 // 估值：回傳 { total_twd, total_usd, breakdown, fx, failed }
-export async function computeSnapshot(state) {
-  const fx = await fetchFx(); // USD→TWD
+export async function computeSnapshot(state, finmindToken) {
+  const fx = await fetchFx(finmindToken); // USD→TWD
   const breakdown = Object.fromEntries(CATS.map((c) => [c, 0]));
   const prices = {};
   const failed = [];
@@ -20,7 +20,7 @@ export async function computeSnapshot(state) {
   for (const h of state?.holdings || []) {
     let valTwd;
     try {
-      if (isPriced(h.type)) prices[priceKey(h)] ??= { ...(await fetchQuote(h)), currency: TYPES[h.type].currency };
+      if (isPriced(h.type)) prices[priceKey(h)] ??= { ...(await fetchQuote(h, finmindToken)), currency: TYPES[h.type].currency };
       const r = valuate({ ...h, amount: h.amount || 0 }, prices, fx, 'TWD'); // 結算一向把缺金額視為 0（前端則顯示原值）
       if (r.priceMissing) throw new Error('無報價');
       valTwd = r.value ?? 0;
@@ -39,7 +39,7 @@ export async function settle(env, session) {
   const raw = await env.HOLDINGS.get('state');
   if (!raw) return { ok: false, error: 'KV 內無持倉' };
   const state = JSON.parse(raw);
-  const snap = await computeSnapshot(state);
+  const snap = await computeSnapshot(state, env.FINMIND_TOKEN);
   // 有任何一筆抓不到價就不寫：缺項的總額會在走勢圖上變成假的下跌，一小時後的排程會再試
   if (snap.failed.length) return { ok: false, error: '報價失敗：' + snap.failed.join(', '), ...snap };
   const date = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10); // 台灣日期
