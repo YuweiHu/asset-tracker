@@ -1,40 +1,29 @@
-/* Service Worker — 快取靜態資源，讓 PWA 可離線開啟 */
-const CACHE = 'asset-tracker-v38';
-const ASSETS = [
-  './',
-  './index.html',
-  './styles.css',
-  './js/app.js',
-  './js/assets.js',
-  './js/router.js',
-  './js/futures.js',
-  './js/config.js',
-  './js/store.js',
-  './js/api.js',
-  './js/calc.js',
-  './js/dropdown.js',
-  './js/dom.js',
-  './js/icons.js',
-  './js/sync.js',
-  './manifest.json',
-  './vendor/chart.umd.min.js',
-  './icons/icon-180.png',
-  './icons/icon-192.png',
-  './icons/icon-512.png'
-];
+/* Service Worker：線上走網路拿最新檔，不需維護檔案清單或版本號。
+ * 網路 3 秒沒回應或離線時，這次開啟改用上次存下的快取；其餘檔案也直接走快取，
+ * 不再逐層等待，也不會新舊檔混用。 */
+const CACHE = 'app';
+let fromCache = false; // 目前這次開啟是否改用快取
 
-self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) =>
+  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())),
+);
+self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
+  e.respondWith(respond(e.request, e.request.mode === 'navigate'));
 });
-self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(keys =>
-    Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
-});
-self.addEventListener('fetch', e => {
-  const url = new URL(e.request.url);
-  // 只快取自家靜態資源；股價/匯率 API 一律走網路
-  if (url.origin !== location.origin) return;
-  e.respondWith(
-    caches.match(e.request).then(hit => hit || fetch(e.request))
-  );
-});
+
+async function respond(req, isPage) {
+  const net = fetch(req).then((res) => {
+    if (res.status === 200) {
+      const copy = res.clone();
+      caches.open(CACHE).then((c) => c.put(req, copy));
+    }
+    return res;
+  });
+  net.catch(() => {}); // 已改用快取時，網路稍後失敗不必報錯
+  if (!isPage && fromCache) return (await caches.match(req)) || net;
+  const res = await Promise.race([net, new Promise((r) => setTimeout(r, 3000))]).catch(() => null);
+  if (isPage) fromCache = !res;
+  return res || (await caches.match(req)) || net;
+}
