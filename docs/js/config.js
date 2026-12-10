@@ -3,12 +3,12 @@
 export const STORE_KEY = 'assetTracker.v1';
 
 export const TYPES = {
-  us_stock: { label: '美股複委託', color: '#007aff', kind: 'stock', currency: 'USD', quote: 'yahoo' },
-  us_firstrade: { label: '美股 Firstrade', color: '#5856d6', kind: 'stock', currency: 'USD', quote: 'yahoo' },
-  tw_stock: { label: '台股', color: '#30b0c7', kind: 'stock', currency: 'TWD' },
-  tw_futures: { label: '台股期貨', color: '#ff9500', kind: 'futures', currency: 'TWD' },
-  cash: { label: '現金', color: '#8e8e93', kind: 'cash' },
-  liability: { label: '負債', color: '#ff3b30', kind: 'liability' },
+  us_stock: { label: '美股複委託', color: 'var(--c-us_stock)', kind: 'stock', currency: 'USD', quote: 'yahoo' },
+  us_firstrade: { label: '美股 Firstrade', color: 'var(--c-us_firstrade)', kind: 'stock', currency: 'USD', quote: 'yahoo' },
+  tw_stock: { label: '台股', color: 'var(--c-tw_stock)', kind: 'stock', currency: 'TWD' },
+  tw_futures: { label: '台股期貨', color: 'var(--c-tw_futures)', kind: 'futures', currency: 'TWD' },
+  cash: { label: '現金', color: 'var(--c-cash)', kind: 'cash' },
+  liability: { label: '負債', color: 'var(--c-liability)', kind: 'liability' },
 };
 export const CATS = Object.keys(TYPES);
 export const kindOf = (t) => TYPES[t]?.kind;
