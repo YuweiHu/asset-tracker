@@ -5,7 +5,7 @@ import { store, save, saveLocal, setState, uid, evalHolding } from './store.js';
 import { login, logout, isLoggedIn, pull, pushNow, schedulePush, setAuthLostHandler, onStatus, fetchHistory, fetchUsQuotes } from './sync.js';
 import { el, svgIcon, renderIcons, fmt, fmtPrice, fmtCompact, pct, segmented, showSheet, futPicker, showPicked } from './ui.js';
 
-const PALETTE = ['#007aff', '#34c759', '#ff9500', '#af52de', '#ff2d55', '#5ac8fa', '#ffcc00', '#5856d6', '#30b0c7', '#a2845e'];
+const PALETTE = Array.from({ length: 10 }, (_, i) => `var(--p${i})`); // 色值在 styles.css，深淺色各一套
 // 表單輸入框 ↔ 持股欄位
 const FIELDS = { fSymbol: 'symbol', fShares: 'shares', fAvgCost: 'avgCost', fName: 'name', fAmount: 'amount', fFutLots: 'lots', fFutMult: 'multiplier', fFutEntry: 'entryPrice', fFutMargin: 'margin' };
 const SYNC_TXT = { pending: '待同步…', syncing: '同步中…', ok: '已同步', error: '同步失敗', offline: '離線（僅本機）' };
@@ -244,7 +244,7 @@ function deleteHolding() {
 /* ---------- 設定 / 備份 ---------- */
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : '';
-  document.querySelector('meta[name="theme-color"]').content = theme === 'dark' ? '#000000' : '#f2f2f7';
+  document.querySelector('meta[name="theme-color"]').content = theme === 'dark' ? '#191612' : '#f5f0e6';
 }
 
 // 依目前 state 套用幣別、主題與設定頁的選取狀態，並重畫
