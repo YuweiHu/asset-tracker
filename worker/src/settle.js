@@ -40,6 +40,8 @@ export async function settle(env, session) {
   if (!raw) return { ok: false, error: 'KV 內無持倉' };
   const state = JSON.parse(raw);
   const snap = await computeSnapshot(state);
+  // 有任何一筆抓不到價就不寫：缺項的總額會在走勢圖上變成假的下跌，一小時後的排程會再試
+  if (snap.failed.length) return { ok: false, error: '報價失敗：' + snap.failed.join(', '), ...snap };
   const date = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10); // 台灣日期
   const ts = Date.now();
   await env.DB.prepare(
