@@ -13,7 +13,8 @@ function pctToNum(s) {
   return isNaN(n) ? null : n / 100;
 }
 async function fetchTaifex(path) {
-  const res = await fetch(TAIFEX + path);
+  // 沒帶 Accept 時 TAIFEX 會回 Swagger 說明頁（HTML、200），Worker 的 fetch 預設不帶
+  const res = await fetch(TAIFEX + path, { headers: { Accept: 'application/json' } });
   if (!res.ok) throw new Error('TAIFEX ' + path + ' ' + res.status);
   return res.json();
 }
