@@ -14,6 +14,8 @@
     }
   ],
   "triggers": {
-    "crons": ["0 6 * * 1-5", "30 21 * * 1-5"]
+    // Cloudflare 的星期 1 = 週日，用 MON-FRI 才是週一到週五。
+    // 各場次一小時後再跑一次：FinMind 依 IP 限額，Worker 的出口 IP 與他人共用，常被用完（HTTP 402）。
+    "crons": ["0 6 * * MON-FRI", "0 7 * * MON-FRI", "30 21 * * MON-FRI", "30 22 * * MON-FRI"]
   }
 }
