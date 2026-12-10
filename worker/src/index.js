@@ -167,11 +167,13 @@ export default {
     return json({ error: 'not found' }, 404);
   },
 
-  // 每日結算（cron）：依觸發的排程決定場次（台股 / 美股）
+  // 每日結算（cron）：台股場次在 UTC 上午（06、07 時），美股在 UTC 晚上（21:30、22:30）
   async scheduled(event, env, ctx) {
-    const session = event.cron === '30 21 * * 1-5' ? 'us' : 'tw';
+    const session = new Date(event.scheduledTime).getUTCHours() >= 12 ? 'us' : 'tw';
     ctx.waitUntil(
-      settle(env, session).catch((e) => console.log('settle error:', e && e.message))
+      settle(env, session)
+        .then((r) => r.ok || console.log('settle skipped:', r.error))
+        .catch((e) => console.log('settle error:', e && e.message))
     );
   },
 };
