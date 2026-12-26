@@ -4,7 +4,14 @@ import { el } from './ui.js';
 
 const API = 'https://asset-sync.asset-sync.workers.dev';
 const STATE_KEY = 'assetTracker.v1', TOKEN_KEY = 'assetTracker.token';
-const read = (key) => JSON.parse(localStorage.getItem(key));
+// 沒有資料或內容毀損時回傳 null
+function read(key) {
+  try {
+    return JSON.parse(localStorage.getItem(key));
+  } catch {
+    return null;
+  }
+}
 
 const withDefaults = (s) => ({
   holdings: [], ...s,
