@@ -1,266 +1,165 @@
-/* 資產追蹤：總覽、走勢、配置、持股清單、新增/編輯、設定、登入與同步。 */
-import { TYPES, CATS, kindOf, isPriced, STALE_MS } from './config.js';
-import { fetchFx, fetchTwPrice, fetchFuturesPrice, priceKey, suggestMultiplier } from './core.js';
-import { store, save, saveLocal, setState, uid, evalHolding } from './store.js';
-import { login, logout, isLoggedIn, pull, pushNow, schedulePush, setAuthLostHandler, onStatus, fetchHistory, fetchUsQuotes } from './sync.js';
-import { el, svgIcon, renderIcons, fmt, fmtPrice, fmtCompact, pct, segmented, showSheet, futPicker, showPicked } from './ui.js';
+/* 資產追蹤：總覽、走勢、配置、持股清單、新增/編輯、設定與備份。 */
+import { TYPES, isPriced, fetchFx, fetchPrices, suggestMultiplier, valuate } from './core.js';
+import { futPicker, showPicked } from './futures.js';
+import { api, logout, save, setState, startSync, state } from './store.js';
+import { el, fmt, fmtCompact, fmtPrice, pct, trend } from './ui.js';
 
-const PALETTE = Array.from({ length: 10 }, (_, i) => `var(--p${i})`); // 色值在 styles.css，深淺色各一套
-// 表單輸入框 ↔ 持股欄位
-const FIELDS = { fSymbol: 'symbol', fShares: 'shares', fAvgCost: 'avgCost', fName: 'name', fAmount: 'amount', fFutLots: 'lots', fFutMult: 'multiplier', fFutEntry: 'entryPrice', fFutMargin: 'margin' };
-const SYNC_TXT = { pending: '待同步…', syncing: '同步中…', ok: '已同步', error: '同步失敗', offline: '離線（僅本機）' };
-
-let editingId = null;
-let pickedFut = null; // 表單選定的期貨商品 {code, name}
-let refreshing = false;
+const STALE_MS = 10 * 60 * 1000; // 報價超過此時間，開啟時自動更新
 let snapshots = []; // 每日結算快照，依時間排序
-let trendDays = 90;
-let points = []; // 走勢圖各點 {label, value, x, y}（x、y 為百分比）
-const marks = {}; // 設定的分段控制：標示目前值
+let points = []; // 走勢圖各點 {label, value, x, y}，x、y 為百分比
 
-/* ---------- 報價更新 ---------- */
-async function refreshAll() {
-  if (refreshing) return;
-  refreshing = true;
+const ccy = () => state.settings.defaultCcy;
+const total = (rows, key = 'value') => rows.reduce((sum, r) => sum + (r[key] || 0), 0);
+
+async function refreshPrices() {
+  if (el.refreshBtn.classList.contains('spin')) return;
   el.refreshBtn.classList.add('spin');
-  try {
-    const { cache, holdings } = store.state;
-    const failed = [];
-    let fxOk = true;
-    try {
-      cache.fxUSDTWD = { rate: await fetchFx(), ts: Date.now() };
-    } catch {
-      fxOk = false;
-    }
-    const priced = holdings.filter((h) => isPriced(h.type));
-    const usSymbols = [...new Set(priced.filter((h) => TYPES[h.type].quote).map((h) => h.symbol))];
-    const us = usSymbols.length ? await fetchUsQuotes(usSymbols).catch(() => ({})) : {};
-    for (const h of priced) {
-      try {
-        const q = TYPES[h.type].quote ? us[h.symbol] : kindOf(h.type) === 'futures' ? await fetchFuturesPrice(h.code) : await fetchTwPrice(h.symbol);
-        if (!q || q.error) throw new Error();
-        cache.prices[priceKey(h)] = { ...q, ts: Date.now() };
-      } catch {
-        failed.push(h.symbol || h.name || h.code);
-      }
-    }
-    cache.lastUpdate = Date.now();
-    save();
-    render();
-    const msg = [failed.length && '股價抓取失敗: ' + failed.join(', '), !fxOk && '匯率抓取失敗'].filter(Boolean);
-    if (msg.length) alert(msg.join('\n'));
-  } finally {
-    refreshing = false;
-    el.refreshBtn.classList.remove('spin');
-  }
+  const { cache, holdings } = state;
+  const rate = await fetchFx().catch(() => null);
+  if (rate) cache.fxUSDTWD = { rate, ts: Date.now() };
+  const { prices, failed } = await fetchPrices(holdings, async (symbols) => (await api('/quotes?symbols=' + encodeURIComponent(symbols))).quotes);
+  Object.assign(cache.prices, prices);
+  cache.lastUpdate = Date.now();
+  save();
+  render();
+  el.refreshBtn.classList.remove('spin');
+  const errors = [failed.length && '股價抓取失敗: ' + failed.join(', '), !rate && '匯率抓取失敗'].filter(Boolean);
+  if (errors.length) alert(errors.join('\n'));
 }
 
-/* ---------- 總覽 ---------- */
+/* ---------- 畫面 ---------- */
 function render() {
-  const net = store.state.settings.assetView === 'net';
-  const rows = store.state.holdings.map((h) => [h, evalHolding(h)]);
-  const totals = Object.fromEntries(CATS.map((c) => [c, 0]));
-  let gross = 0, debt = 0, pnl = 0, hasPnl = false;
-  for (const [h, r] of rows) {
-    if (r.value == null) continue; // 缺報價或匯率：不計入
-    totals[h.type] += r.value;
-    if (kindOf(h.type) === 'liability') debt += r.value;
-    else gross += r.value;
-    if (r.pnl != null) {
-      pnl += r.pnl;
-      hasPnl = true;
-    }
-  }
+  const { settings, cache } = state, fx = cache.fxUSDTWD, net = settings.assetView === 'net', dark = settings.theme === 'dark';
+  document.documentElement.dataset.theme = settings.theme;
+  document.querySelector('meta[name="theme-color"]').content = dark ? '#191612' : '#f5f0e6';
+  for (const name of ['defaultCcy', 'assetView', 'theme']) el.settingsForm.elements[name].value = settings[name];
+
+  const rows = state.holdings.map((h) => ({ h, ...valuate(h, cache.prices, fx?.rate, ccy()) }));
+  const of = (...types) => rows.filter((r) => types.includes(r.h.type));
+  const debt = total(of('liability')), gross = total(rows) - debt, pnl = total(rows, 'pnl');
   el.totalLabel.textContent = net ? '淨資產' : '總資產';
-  el.totalValue.textContent = rows.length ? fmt(net ? gross - debt : gross) : '—';
-  el.totalPnl.className = 'hero-sub ' + (pnl >= 0 ? 'up' : 'down');
-  el.totalPnl.innerHTML = hasPnl ? `未實現損益 ${svgIcon(pnl >= 0 ? 'up' : 'down', 15)} ${fmt(Math.abs(pnl))}` : '';
-  const fx = store.state.cache.fxUSDTWD;
+  el.totalValue.textContent = rows.length ? fmt(net ? gross - debt : gross, ccy()) : '—';
+  el.totalPnl.className = 'hero-sub ' + trend(pnl);
+  el.totalPnl.innerHTML = rows.some((r) => r.pnl != null)
+    ? `未實現損益 <svg viewBox="0 0 24 24"><path d="${pnl >= 0 ? 'm5 12 7-7 7 7M12 19V5' : 'M12 5v14M19 12l-7 7-7-7'}"/></svg> ${fmt(Math.abs(pnl), ccy())}` : '';
   el.fxLine.textContent = fx ? `目前匯率 1 USD = ${fx.rate.toFixed(3)} TWD（${new Date(fx.ts).toLocaleString('zh-TW')}）` : '尚未取得匯率';
 
-  const bySymbol = (types) => {
-    const sums = {};
-    for (const [h, r] of rows) if (types.includes(h.type) && r.value > 0) sums[h.symbol] = (sums[h.symbol] || 0) + r.value;
-    return Object.entries(sums).map(([s, v], i) => [s, v, PALETTE[i % PALETTE.length]]);
-  };
-  const cats = CATS.filter((c) => kindOf(c) !== 'liability' && totals[c] > 0).map((c) => [TYPES[c].label, totals[c], TYPES[c].color]);
-  el.alloc.innerHTML = stack('資產配置', cats, '尚無資料') + stack('台股配置', bySymbol(['tw_stock']), '尚無持股') + stack('美股配置', bySymbol(['us_stock', 'us_firstrade']), '尚無持股');
+  const byType = Object.entries(TYPES).filter(([t]) => t !== 'liability').map(([t, { label, color }]) => [label, total(of(t)), color]);
+  const bySymbol = (...types) => Object.entries(Object.groupBy(of(...types).filter((r) => r.value > 0), (r) => r.h.symbol)).map(([s, group], i) => [s, total(group), i % 10]);
+  el.alloc.innerHTML = stack('資產配置', byType, '尚無資料') + stack('台股配置', bySymbol('tw_stock'), '尚無持股') + stack('美股配置', bySymbol('us_stock', 'us_firstrade'), '尚無持股');
 
-  el.holdingsList.innerHTML = rows.length
-    ? CATS.filter((c) => net || kindOf(c) !== 'liability') // 總資產模式隱藏負債
-        .map((c) => {
-          const items = rows.filter(([h]) => h.type === c);
-          const sign = kindOf(c) === 'liability' ? '−' : '';
-          return items.length
-            ? `<h3 class="section"><span>${TYPES[c].label}</span><span>${sign}${fmt(totals[c])}</span></h3><div class="group">${items.map(([h, r]) => holdingRow(h, r, sign)).join('')}</div>`
-            : '';
-        })
-        .join('')
-    : '<p class="empty">尚無資產<br>點右上角 ＋ 新增美股、台股或現金</p>';
+  el.holdingsList.innerHTML = Object.entries(TYPES).filter(([t]) => of(t).length && (net || t !== 'liability')) // 總資產模式隱藏負債
+    .map(([t, { label }]) => {
+      const sign = t === 'liability' ? '−' : '';
+      return `<h3 class="section"><span>${label}</span><span>${sign}${fmt(total(of(t)), ccy())}</span></h3><div class="group">${of(t).map((r) => holdingRow(r, sign)).join('')}</div>`;
+    }).join('') || (rows.length ? '' : '<p class="empty">尚無資產<br>點右上角 ＋ 新增美股、台股或現金</p>');
+  renderTrend();
 }
 
-// 堆疊長條 + 圖例（iPhone 儲存空間風格）；entries: [標籤, 金額, 顏色]
+// 堆疊長條加圖例；entries: [標籤, 金額, 色盤編號]
 function stack(title, entries, empty) {
-  const sum = entries.reduce((a, [, v]) => a + v, 0) || 1;
-  const body = entries.length
-    ? `<div class="stack">${entries.map(([, v, c]) => `<i style="flex:${v};background:${c}"></i>`).join('')}</div>` +
-      `<div class="legend">${entries.map(([l, v, c]) => `<span><i style="background:${c}"></i>${l} ${((v / sum) * 100).toFixed(1)}%</span>`).join('')}</div>`
-    : `<p class="hint">${empty}</p>`;
-  return `<div class="alloc"><h3>${title}</h3>${body}</div>`;
+  const shown = entries.filter(([, v]) => v > 0), sum = shown.reduce((a, [, v]) => a + v, 0);
+  const bars = shown.map(([, v, c]) => `<i style="flex:${v};background:var(--p${c})"></i>`).join('');
+  const legend = shown.map(([l, v, c]) => `<span><i style="background:var(--p${c})"></i>${l} ${((v / sum) * 100).toFixed(1)}%</span>`).join('');
+  return `<div class="alloc"><h3>${title}</h3>${sum ? `<div class="stack">${bars}</div><div class="legend">${legend}</div>` : `<p class="hint">${empty}</p>`}</div>`;
 }
 
-function holdingRow(h, r, sign) {
-  const kind = kindOf(h.type);
-  const [name, meta] =
-    kind === 'stock' ? [h.symbol, `${h.shares} 股${r.price != null ? ` · @ ${fmtPrice(r.price, r.ccy)}` : ''}`]
-    : kind === 'futures' ? [h.name || h.code, `${h.lots > 0 ? '多' : '空'} ${Math.abs(h.lots)} 口${r.price != null ? ` · 近月 ${r.price}${r.contract ? '（' + r.contract + '）' : ''}` : ''}`]
-    : [h.name, h.currency];
-  const changes = r.priceMissing ? '' : [['今日', r.dayPct], ['損益', r.pnlPct]].filter(([, v]) => v != null)
-    .map(([t, v]) => `<small class="${v >= 0 ? 'up' : 'down'}">${t} ${pct(v)}</small>`).join('');
-  const value = r.priceMissing ? '<span class="muted">待更新</span>' : sign + fmt(r.value);
-  return `<button type="button" class="row holding" data-id="${h.id}"><span><b>${name}</b><small>${meta}</small></span><span class="end"><b>${value}</b>${changes}</span></button>`;
+function holdingRow({ h, price, contract, value, dayPct, pnlPct }, sign) {
+  const { kind, currency } = TYPES[h.type];
+  const meta =
+    kind === 'stock' ? `${h.shares} 股${price ? ` · @ ${fmtPrice(price, currency)}` : ''}`
+    : kind === 'futures' ? `${h.lots > 0 ? '多' : '空'} ${Math.abs(h.lots)} 口${price ? ` · 近月 ${price}（${contract}）` : ''}`
+    : h.currency;
+  const changes = [['今日', dayPct], ['損益', pnlPct]].filter(([, n]) => n != null).map(([label, n]) => `<small class="${trend(n)}">${label} ${pct(n)}</small>`).join('');
+  const amount = isPriced(h) && !price ? '<span class="muted">待更新</span>' : sign + fmt(value, ccy());
+  return `<button class="row holding" data-id="${h.id}"><span><b>${h.symbol || h.name}</b><small>${meta}</small></span><span class="end"><b>${amount}</b>${changes}</span></button>`;
 }
 
-/* ---------- 走勢（SVG）---------- */
+/* ---------- 走勢 ---------- */
 async function loadHistory() {
   try {
-    snapshots = await fetchHistory(trendDays);
+    snapshots = (await api('/history?days=' + el.range.elements.days.value)).snapshots;
   } catch {
-    // 離線或未登入：保留現有資料
+    // 離線：保留現有資料
   }
   renderTrend();
 }
 
 function renderTrend() {
-  const ys = snapshots.map((r) => (store.displayCcy === 'USD' ? r.total_usd : r.total_twd));
-  const lo = Math.min(...ys), hi = Math.max(...ys);
-  points = snapshots.map((r, i) => {
-    const d = new Date(r.ts);
-    return { label: `${d.getMonth() + 1}/${d.getDate()}`, value: ys[i], x: ys.length > 1 ? (i / (ys.length - 1)) * 100 : 50, y: 100 - ((ys[i] - lo) / (hi - lo || 1)) * 100 };
+  const values = snapshots.map((r) => r['total_' + ccy().toLowerCase()]);
+  const lo = Math.min(...values), hi = Math.max(...values), first = values[0], last = values.at(-1), diff = last - first;
+  points = values.map((value, i) => {
+    const date = new Date(snapshots[i].ts);
+    return { value, label: `${date.getMonth() + 1}/${date.getDate()}`, x: values.length > 1 ? (i / (values.length - 1)) * 100 : 50, y: 100 - ((value - lo) / (hi - lo || 1)) * 100 };
   });
-  el.trendChart.className = 'chart ' + (ys.at(-1) >= ys[0] ? 'up' : 'down');
-  el.trendChart.innerHTML = '';
-  showTrendMeta();
-  if (!points.length) return;
   const line = points.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(' ');
-  el.trendChart.innerHTML =
-    `<div class="plot"><svg viewBox="0 0 100 100" preserveAspectRatio="none">` +
-    `<defs><linearGradient id="fade" x2="0" y2="1"><stop offset="0" stop-color="currentColor" stop-opacity=".25"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs>` +
-    `<polygon points="0,100 ${line} 100,100" fill="url(#fade)"/><polyline points="${line}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` +
-    `</svg><i class="cursor" hidden></i><i class="dot" hidden></i></div>` +
-    `<div class="axis-y">${[hi, (hi + lo) / 2, lo].map((v) => `<span>${fmtCompact(v)}</span>`).join('')}</div>` +
-    `<div class="axis-x"><span>${points[0].label}</span><span>${points.at(-1).label}</span></div>`;
+  el.trendChart.innerHTML = points.length
+    ? `<div class="plot"><svg viewBox="0 0 100 100" preserveAspectRatio="none">
+        <linearGradient id="fade" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".25"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient>
+        <polygon points="0,100 ${line} 100,100"/><polyline points="${line}"/></svg><div class="cursor" hidden><i></i></div></div>
+      <div class="axis-y">${[hi, (hi + lo) / 2, lo].map((v) => `<span>${fmtCompact(v, ccy())}</span>`).join('')}</div>
+      <div class="axis-x"><span>${points[0].label}</span><span>${points.at(-1).label}</span></div>` : '';
+  const comparable = points.length > 1 && first;
+  el.trendMeta.className = 'note ' + (comparable ? trend(diff) : '');
+  el.trendMeta.textContent = comparable ? `區間變化 ${diff >= 0 ? '+' : '-'}${fmt(Math.abs(diff), ccy())}（${pct((diff / first) * 100)}）`
+    : points.length ? `目前 ${fmt(last, ccy())} ・ 持續累積中` : '尚無歷史資料，每日收盤後會自動記錄';
 }
 
-// 走勢說明列：平時顯示區間變化，觸控/滑過時顯示該日金額
-function showTrendMeta(p) {
-  const first = points[0]?.value, last = points.at(-1)?.value, diff = last - first;
-  const [cls, text] =
-    p ? ['', `${p.label}　${fmt(p.value)}`]
-    : !points.length ? ['', '尚無歷史資料，每日收盤後會自動記錄']
-    : points.length > 1 && first ? [diff >= 0 ? 'up' : 'down', `區間變化 ${diff >= 0 ? '+' : '-'}${fmt(Math.abs(diff))}（${pct((diff / first) * 100)}）`]
-    : ['', `目前 ${fmt(last)} ・ 持續累積中`];
-  el.trendMeta.className = 'note ' + cls;
-  el.trendMeta.textContent = text;
-}
-
+// 觸控或滑過時，說明列改顯示該日金額
 function scrub(e) {
   const plot = el.trendChart.querySelector('.plot');
   if (!plot) return;
-  const box = plot.getBoundingClientRect();
-  const i = Math.round(Math.min(Math.max((e.clientX - box.left) / box.width, 0), 1) * (points.length - 1));
-  const p = points[i];
-  const [cursor, dot] = plot.querySelectorAll('i');
-  cursor.hidden = dot.hidden = false;
-  cursor.style.left = dot.style.left = p.x + '%';
-  dot.style.top = p.y + '%';
-  showTrendMeta(p);
+  const box = plot.getBoundingClientRect(), cursor = plot.querySelector('.cursor');
+  const p = points[Math.round(Math.min(Math.max((e.clientX - box.left) / box.width, 0), 1) * (points.length - 1))];
+  cursor.hidden = false;
+  cursor.style.left = p.x + '%';
+  cursor.firstChild.style.top = p.y + '%';
+  el.trendMeta.className = 'note';
+  el.trendMeta.textContent = `${p.label}　${fmt(p.value, ccy())}`;
 }
 
-function endScrub() {
-  el.trendChart.querySelectorAll('.plot i').forEach((i) => (i.hidden = true));
-  showTrendMeta();
+/* ---------- 新增 / 編輯：輸入框的 name 就是持股欄位 ---------- */
+function openForm(holding) {
+  const h = { type: 'us_stock', currency: 'TWD', ...holding };
+  el.formTitle.textContent = h.id ? '編輯資產' : '新增資產';
+  for (const input of el.assetForm.elements) if (input.name) input.value = h[input.name] ?? '';
+  el.deleteBtn.parentNode.hidden = !h.id;
+  showPicked(el.futPicked, h);
+  el.futSearch.value = el.futResults.innerHTML = '';
+  showFields();
+  el.assetDialog.showModal();
 }
 
-/* ---------- 新增 / 編輯 ---------- */
-function openForm(id) {
-  editingId = id || null;
-  const h = store.state.holdings.find((x) => x.id === id) || {};
-  el.formTitle.textContent = id ? '編輯資產' : '新增資產';
-  el.fDelete.hidden = !id;
-  el.fType.value = h.type || 'us_stock';
-  el.fCurrency.value = h.currency || 'TWD';
-  for (const [input, key] of Object.entries(FIELDS)) el[input].value = h[key] ?? '';
-  pickedFut = kindOf(h.type) === 'futures' ? { code: h.code, name: h.name } : null;
-  showPicked(el.fFutSelected, pickedFut);
-  el.fFutSearch.value = el.fFutResults.innerHTML = '';
-  showFormFields();
-  showSheet(el.formModal, true);
+// 只啟用該類別的欄位；停用的欄位不驗證也不存檔
+function showFields() {
+  const { kind } = TYPES[el.assetForm.elements.type.value];
+  for (const group of el.assetForm.querySelectorAll('fieldset')) group.hidden = group.disabled = group.dataset.kind !== kind;
 }
 
-function showFormFields() {
-  const t = el.fType.value;
-  const group = isPriced(t) ? kindOf(t) : 'amount';
-  el.assetForm.querySelectorAll('[data-kind]').forEach((g) => (g.hidden = g.dataset.kind !== group));
+function closeForm(holdings) {
+  state.holdings = holdings;
+  save();
+  render();
+  el.assetDialog.close();
 }
 
 function saveForm(e) {
   e.preventDefault();
-  const type = el.fType.value;
-  const text = (id) => el[id].value.trim();
-  const num = (id) => parseFloat(el[id].value);
-  let h;
-  if (kindOf(type) === 'stock') {
-    if (!text('fSymbol') || isNaN(num('fShares'))) return alert('請填寫股票代號與股數');
-    h = { type, symbol: text('fSymbol').toUpperCase(), shares: num('fShares'), avgCost: text('fAvgCost') === '' ? null : num('fAvgCost') };
-  } else if (kindOf(type) === 'futures') {
-    if (!pickedFut) return alert('請先搜尋並選擇期貨商品');
-    const [lots, multiplier, entryPrice, margin] = ['fFutLots', 'fFutMult', 'fFutEntry', 'fFutMargin'].map(num);
-    if (isNaN(lots) || lots === 0) return alert('請填寫口數（做空填負數）');
-    if ([multiplier, entryPrice, margin].some(isNaN)) return alert('請填寫乘數、進場價與保證金');
-    h = { type, ...pickedFut, lots, multiplier, entryPrice, margin };
-  } else {
-    if (!text('fName') || isNaN(num('fAmount'))) return alert('請填寫名稱與金額');
-    h = { type, name: text('fName'), currency: el.fCurrency.value, amount: num('fAmount') };
-  }
-  h.id = editingId || uid();
-  const i = store.state.holdings.findIndex((x) => x.id === h.id);
-  if (i < 0) store.state.holdings.push(h);
-  else store.state.holdings[i] = h;
-  save();
-  showSheet(el.formModal, false);
-  render();
-  if (isPriced(type)) refreshAll();
+  const h = {};
+  for (const input of el.assetForm.elements)
+    if (input.name && !input.matches(':disabled')) h[input.name] = input.type !== 'number' ? input.value.trim() : input.value === '' ? null : +input.value;
+  if (TYPES[h.type].kind === 'futures' && !(h.code && h.lots)) return alert('請選擇期貨商品，並填寫口數（做空填負數）');
+  if (h.symbol) h.symbol = h.symbol.toUpperCase();
+  const others = state.holdings, i = others.findIndex((x) => x.id === h.id);
+  h.id ||= crypto.randomUUID();
+  closeForm(i < 0 ? [...others, h] : others.with(i, h));
+  if (isPriced(h)) refreshPrices();
 }
 
-function deleteHolding() {
-  if (!editingId || !confirm('確定刪除這筆資產？')) return;
-  store.state.holdings = store.state.holdings.filter((x) => x.id !== editingId);
-  save();
-  showSheet(el.formModal, false);
-  render();
-}
-
-/* ---------- 設定 / 備份 ---------- */
-function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : '';
-  document.querySelector('meta[name="theme-color"]').content = theme === 'dark' ? '#191612' : '#f5f0e6';
-}
-
-// 依目前 state 套用幣別、主題與設定頁的選取狀態，並重畫
-function applySettings() {
-  const s = store.state.settings;
-  store.displayCcy = s.defaultCcy || 'TWD';
-  applyTheme(s.theme);
-  marks.ccy(store.displayCcy);
-  marks.view(s.assetView || 'gross');
-  marks.theme(s.theme || 'light');
-  render();
-}
-
+/* ---------- 備份 ---------- */
 function exportData() {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(store.state, null, 2)], { type: 'application/json' }));
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
   a.download = `asset-backup-${new Date().toISOString().slice(0, 10)}.json`;
   a.click();
 }
@@ -271,125 +170,57 @@ async function importData(file) {
     if (!data.holdings) throw new Error('格式錯誤');
     setState(data);
     save();
-    applySettings();
+    render();
     alert('匯入成功');
-  } catch (e) {
-    alert('匯入失敗：' + e.message);
-  }
-}
-
-/* ---------- 登入 / 同步 ---------- */
-function showLogin() {
-  el.loginUser.value ||= 'cliffhu';
-  el.loginErr.textContent = '';
-  el.loginOverlay.classList.add('show');
-}
-
-async function doLogin(e) {
-  e.preventDefault();
-  const user = el.loginUser.value.trim(), pass = el.loginPass.value;
-  if (!user || !pass) return (el.loginErr.textContent = '請輸入帳號與密碼');
-  el.loginBtn.disabled = true;
-  el.loginErr.textContent = '登入中…';
-  try {
-    await login(user, pass);
-    el.loginPass.value = el.loginErr.textContent = '';
-    el.loginOverlay.classList.remove('show');
-    await bootSync();
   } catch (err) {
-    el.loginErr.textContent = err.message || '登入失敗';
-  } finally {
-    el.loginBtn.disabled = false;
+    alert('匯入失敗：' + err.message);
   }
 }
 
-function renderSyncStatus({ status, lastSync }) {
-  el.syncStatus.textContent = status === 'ok' && lastSync ? '已同步 ' + new Date(lastSync).toLocaleTimeString('zh-TW') : SYNC_TXT[status] || '';
-  el.syncStatus.classList.toggle('down', status === 'error');
-}
-
-// 開機同步：雲端較新 → 採用；本機較新 → 推送；雲端沒資料 → 上傳本機
-async function bootSync() {
-  try {
-    const remote = await pull();
-    const local = store.state.meta?.updatedAt || 0, cloud = remote?.meta?.updatedAt || 0;
-    if (!remote) save();
-    else if (cloud > local) {
-      setState(remote);
-      saveLocal();
-    } else if (local > cloud) pushNow().catch(() => {});
-  } catch {
-    renderSyncStatus({ status: 'offline' });
-  }
-  applySettings();
-  const last = store.state.cache.lastUpdate;
-  if (store.state.holdings.some((h) => isPriced(h.type)) && (!last || Date.now() - last > STALE_MS)) refreshAll();
-  loadHistory();
-}
-
-/* ---------- 啟用 ---------- */
 export function initAssets() {
-  el.fType.innerHTML = CATS.map((t) => `<option value="${t}">${TYPES[t].label}</option>`).join('');
-  el.fType.addEventListener('change', showFormFields);
-  el.assetForm.addEventListener('submit', saveForm);
-  el.fCancel.addEventListener('click', () => showSheet(el.formModal, false));
-  el.fDelete.addEventListener('click', deleteHolding);
-  el.fabAdd.addEventListener('click', () => openForm());
-  el.holdingsList.addEventListener('click', (e) => {
-    const row = e.target.closest('[data-id]');
-    if (row) openForm(row.dataset.id);
-  });
-  futPicker(el.fFutSearch, el.fFutResults, (code, name) => {
-    pickedFut = { code, name };
-    if (!el.fFutMult.value) el.fFutMult.value = suggestMultiplier(name) || '';
-    showPicked(el.fFutSelected, pickedFut);
+  el.assetForm.elements.type.innerHTML = Object.entries(TYPES).map(([t, { label }]) => `<option value="${t}">${label}</option>`).join('');
+  el.assetForm.elements.type.onchange = showFields;
+  el.assetForm.onsubmit = saveForm;
+  el.addBtn.onclick = () => openForm();
+  el.deleteBtn.onclick = () => confirm('確定刪除這筆資產？') && closeForm(state.holdings.filter((h) => h.id !== el.assetForm.elements.id.value));
+  el.holdingsList.onclick = (e) => {
+    const row = e.target.closest('button');
+    if (row) openForm(state.holdings.find((h) => h.id === row.dataset.id));
+  };
+  futPicker(el.futSearch, el.futResults, el.futPicked, ({ code, name }) => {
+    const { elements } = el.futFields;
+    elements.code.value = code;
+    elements.name.value = name;
+    elements.multiplier.value ||= suggestMultiplier(name);
   });
 
-  el.refreshBtn.addEventListener('click', refreshAll);
-  el.settingsBtn.addEventListener('click', () => showSheet(el.settingsModal, true));
-  el.sClose.addEventListener('click', () => showSheet(el.settingsModal, false));
-  el.sExport.addEventListener('click', exportData);
-  el.sImport.addEventListener('click', () => el.sImportFile.click());
-  el.sImportFile.addEventListener('change', (e) => e.target.files[0] && importData(e.target.files[0]));
-  for (const sheet of [el.formModal, el.settingsModal]) sheet.addEventListener('click', (e) => e.target === sheet && showSheet(sheet, false));
-  document.addEventListener('keydown', (e) => e.key === 'Escape' && document.querySelectorAll('.sheet.show').forEach((s) => showSheet(s, false)));
+  el.refreshBtn.onclick = refreshPrices;
+  el.settingsBtn.onclick = () => el.settings.showModal();
+  el.settingsForm.onchange = () => {
+    Object.assign(state.settings, Object.fromEntries(new FormData(el.settingsForm)));
+    save();
+    render();
+  };
+  el.exportBtn.onclick = exportData;
+  el.importFile.onchange = (e) => e.target.files[0] && importData(e.target.files[0]); // 取消選檔時沒有檔案
+  el.logoutBtn.onclick = () => {
+    el.settings.close();
+    logout();
+  };
+  // 點取消、完成或面板外的暗處都會關閉
+  for (const dialog of document.querySelectorAll('dialog'))
+    dialog.onclick = (e) => {
+      if (e.target === dialog || e.target.matches('.close')) dialog.close();
+    };
 
-  marks.ccy = segmented(el.ccyToggle, store.displayCcy, (v) => {
-    store.displayCcy = store.state.settings.defaultCcy = v;
-    save();
+  el.range.onchange = loadHistory;
+  el.trendChart.onpointermove = scrub;
+  el.trendChart.onpointerleave = el.trendChart.onpointercancel = renderTrend;
+
+  render();
+  startSync(() => {
     render();
-    renderTrend();
-  });
-  marks.view = segmented(el.viewToggle, 'gross', (v) => {
-    store.state.settings.assetView = v;
-    save();
-    render();
-  });
-  marks.theme = segmented(el.themeToggle, 'light', (v) => {
-    store.state.settings.theme = v;
-    save();
-    applyTheme(v);
-  });
-  segmented(el.rangeToggle, trendDays, (v) => {
-    trendDays = +v;
+    if (state.holdings.some(isPriced) && !(Date.now() - state.cache.lastUpdate < STALE_MS)) refreshPrices();
     loadHistory();
   });
-  el.trendChart.addEventListener('pointermove', scrub);
-  el.trendChart.addEventListener('pointerleave', endScrub);
-  el.trendChart.addEventListener('pointercancel', endScrub);
-
-  el.loginForm.addEventListener('submit', doLogin);
-  el.logoutBtn.addEventListener('click', () => {
-    logout();
-    showSheet(el.settingsModal, false);
-    showLogin();
-  });
-
-  renderIcons();
-  applySettings();
-  store.onSave = schedulePush;
-  setAuthLostHandler(showLogin);
-  onStatus(renderSyncStatus);
-  if (isLoggedIn()) bootSync();
-  else showLogin();
 }

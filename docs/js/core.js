@@ -1,77 +1,86 @@
-/* 純邏輯：FinMind 報價與估值。前端與 Worker（每日結算）共用，不碰 DOM 與 localStorage。 */
-import { kindOf, FINMIND_API, PRICE_LOOKBACK_DAYS, FUT_LOOKBACK_DAYS } from './config.js';
+/* 前端與 Worker（每日結算）共用的純邏輯：類別表、FinMind 報價、估值。不碰 DOM 與 localStorage。 */
 
-const since = (days) => new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+// 新增資產類別只需在這裡加一筆；kind 決定估值方式與表單欄位，color 是 styles.css 的色盤編號
+export const TYPES = {
+  us_stock: { label: '美股複委託', color: 0, kind: 'stock', currency: 'USD' },
+  us_firstrade: { label: '美股 Firstrade', color: 2, kind: 'stock', currency: 'USD' },
+  tw_stock: { label: '台股', color: 1, kind: 'stock', currency: 'TWD' },
+  tw_futures: { label: '台股期貨', color: 3, kind: 'futures', currency: 'TWD' },
+  cash: { label: '現金', color: 6, kind: 'amount' },
+  liability: { label: '負債', color: 5, kind: 'amount' },
+};
+export const isPriced = (h) => TYPES[h.type].kind !== 'amount';
+const isUs = (h) => TYPES[h.type].currency === 'USD';
 
-// token 只有 Worker 會傳（存成 Worker secret）。前端是公開網站，不帶 token
+// token 只有 Worker 會傳（Worker secret）。前端是公開網站，不帶 token
 export async function finmind(params, token) {
-  const res = await fetch(`${FINMIND_API}?${new URLSearchParams(params)}`, token ? { headers: { Authorization: 'Bearer ' + token } } : undefined);
+  const res = await fetch('https://api.finmindtrade.com/api/v4/data?' + new URLSearchParams(params), token && { headers: { Authorization: 'Bearer ' + token } });
   if (!res.ok) throw new Error('HTTP ' + res.status);
-  const data = await res.json();
-  if (data.status && data.status !== 200) throw new Error(data.msg || 'FinMind ' + data.status);
-  return data.data || [];
+  return (await res.json()).data;
 }
 
-const byDate = (rows, field) => rows.filter((r) => r[field] > 0).sort((a, b) => String(a.date).localeCompare(String(b.date)));
-
-// 台股：最新收盤與前一交易日收盤（算今日漲跌）
-export async function fetchTwPrice(symbol, token) {
-  const rows = byDate(await finmind({ dataset: 'TaiwanStockPrice', data_id: symbol, start_date: since(PRICE_LOOKBACK_DAYS) }, token), 'close');
+// 近 14 天（至少兩個交易日，可算今日漲跌）中 field 有值的列，舊到新
+async function recent(dataset, data_id, field, token) {
+  const start_date = new Date(Date.now() - 14 * 864e5).toISOString().slice(0, 10);
+  const rows = (await finmind({ dataset, data_id, start_date }, token)).filter((r) => r[field] > 0).sort((a, b) => a.date.localeCompare(b.date));
   if (!rows.length) throw new Error('無報價');
-  return { price: rows.at(-1).close, prevClose: (rows.at(-2) || rows.at(-1)).close, currency: 'TWD' };
+  return rows;
 }
 
-// USD→TWD：台銀即期賣出最新值
-export async function fetchFx(token) {
-  const rows = byDate(await finmind({ dataset: 'TaiwanExchangeRate', data_id: 'USD', start_date: since(PRICE_LOOKBACK_DAYS) }, token), 'spot_sell');
-  if (!rows.length) throw new Error('無匯率');
-  return rows.at(-1).spot_sell;
+// USD→TWD：台銀即期賣出
+export const fetchFx = async (token) => (await recent('TaiwanExchangeRate', 'USD', 'spot_sell', token)).at(-1).spot_sell;
+
+async function fetchTwPrice(symbol, token) {
+  const rows = await recent('TaiwanStockPrice', symbol, 'close', token);
+  return { price: rows.at(-1).close, prevClose: (rows.at(-2) || rows.at(-1)).close };
 }
 
 // 期貨「近一」：最新交易日中到期月最小的單式合約
 export async function fetchFuturesPrice(code, token) {
-  const rows = (await finmind({ dataset: 'TaiwanFuturesDaily', data_id: code, start_date: since(FUT_LOOKBACK_DAYS) }, token))
-    .filter((r) => r.close > 0 && !String(r.contract_date).includes('/'));
-  if (!rows.length) throw new Error('無期貨報價');
-  const date = rows.at(-1).date;
-  const near = rows.filter((r) => r.date === date).sort((a, b) => String(a.contract_date).localeCompare(String(b.contract_date)))[0];
-  return { price: near.close, contract: near.contract_date, dayPct: near.spread_per ?? null, date, ts: Date.now() };
+  const rows = (await recent('TaiwanFuturesDaily', code, 'close', token)).filter((r) => !r.contract_date.includes('/'));
+  const near = rows.filter((r) => r.date === rows.at(-1).date).sort((a, b) => a.contract_date.localeCompare(b.contract_date))[0];
+  return { price: near.close, contract: near.contract_date, dayPct: near.spread_per };
+}
+
+export const priceKey = (h) => h.type + ':' + (h.code || h.symbol).toUpperCase();
+
+// 抓所有持股的報價。美股一次批次抓：fetchUs(代號陣列) 回傳 { 代號: {price, prevClose} | {error} }
+export async function fetchPrices(holdings, fetchUs, token) {
+  const prices = {}, failed = [];
+  const priced = holdings.filter(isPriced);
+  const usSymbols = [...new Set(priced.filter(isUs).map((h) => h.symbol))];
+  const us = usSymbols.length ? await fetchUs(usSymbols).catch(() => ({})) : {};
+  for (const h of priced) {
+    try {
+      const q = isUs(h) ? us[h.symbol] : h.code ? await fetchFuturesPrice(h.code, token) : await fetchTwPrice(h.symbol, token);
+      if (!q.price) throw new Error(q.error);
+      prices[priceKey(h)] = q;
+    } catch {
+      failed.push(h.symbol || h.name);
+    }
+  }
+  return { prices, failed };
 }
 
 // 依商品名稱建議每口乘數（使用者可改）
 export function suggestMultiplier(name) {
-  if (!name) return null;
-  if (/[臺台](指|股期貨)/.test(name)) return name.includes('微型') ? 10 : name.includes('小型') ? 50 : 200; // 大台（臺股期貨 TX）每點 200
-  if (name.includes('小型')) return 100;
-  if (name.includes('期貨')) return 2000;
-  return null;
+  const mini = name.includes('小型');
+  if (/[臺台](指|股期貨)/.test(name)) return name.includes('微型') ? 10 : mini ? 50 : 200; // 大台（臺股期貨 TX）每點 200
+  return mini ? 100 : name.includes('期貨') ? 2000 : '';
 }
 
-export const priceKey = (h) => (kindOf(h.type) === 'futures' ? 'tw_futures:' + h.code : h.type + ':' + h.symbol.toUpperCase());
-
-// 單筆持股估值，以 ccy 表示。現金與負債回傳正值，正負由呼叫端依類別處理；缺報價或匯率時 value 為 null。
+// 單筆持股估值，以 ccy 表示。負債也回傳正值，正負由呼叫端處理；缺報價或匯率時 value 不是數字（null／undefined）
 export function valuate(h, prices, rate, ccy) {
-  const convert = (amount, from) =>
-    from === ccy ? amount : !rate ? null : from === 'USD' && ccy === 'TWD' ? amount * rate : from === 'TWD' && ccy === 'USD' ? amount / rate : amount;
-  const kind = kindOf(h.type);
-  const base = { value: null, pnl: null, pnlPct: null, dayPct: null, priceMissing: false };
-  if (kind === 'cash' || kind === 'liability') return { ...base, value: convert(h.amount, h.currency) };
+  const { kind, currency = h.currency } = TYPES[h.type];
+  const convert = (n) => (n == null || currency === ccy ? n : !rate ? null : ccy === 'TWD' ? n * rate : n / rate);
+  if (kind === 'amount') return { value: convert(h.amount || 0) };
   const p = prices[priceKey(h)];
-  if (!p) return { ...base, priceMissing: true };
-  if (kind === 'futures') {
-    const pnl = (p.price - h.entryPrice) * (h.multiplier || 0) * h.lots; // 未實現損益（台幣）
-    return {
-      ...base, value: convert((h.margin || 0) + pnl, 'TWD'), pnl: convert(pnl, 'TWD'),
-      pnlPct: h.margin ? (pnl / h.margin) * 100 : null, dayPct: p.dayPct ?? null, price: p.price, ccy: 'TWD', contract: p.contract,
-    };
-  }
-  const native = p.price * h.shares;
-  const hasCost = h.avgCost != null && !isNaN(h.avgCost);
-  const cost = hasCost ? h.avgCost * h.shares : 0;
+  if (!p) return {};
+  const stock = kind === 'stock';
+  const cost = stock ? h.avgCost * h.shares : h.margin;
+  const pnl = !stock ? (p.price - h.entryPrice) * h.multiplier * h.lots : h.avgCost == null ? null : p.price * h.shares - cost;
   return {
-    ...base, value: convert(native, p.currency), price: p.price, ccy: p.currency,
-    pnl: hasCost ? convert(native - cost, p.currency) : null,
-    pnlPct: hasCost && cost ? ((p.price - h.avgCost) / h.avgCost) * 100 : null,
-    dayPct: p.prevClose ? ((p.price - p.prevClose) / p.prevClose) * 100 : null,
+    price: p.price, contract: p.contract, value: convert(stock ? p.price * h.shares : cost + pnl), pnl: convert(pnl),
+    pnlPct: pnl != null && cost ? (pnl / cost) * 100 : null, dayPct: p.prevClose ? (p.price / p.prevClose - 1) * 100 : p.dayPct,
   };
 }
