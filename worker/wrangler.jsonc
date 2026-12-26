@@ -2,6 +2,7 @@
   "name": "asset-sync",
   "main": "src/index.js",
   "compatibility_date": "2024-11-01",
+  "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
   "kv_namespaces": [
     { "binding": "HOLDINGS", "id": "75bd350667a549aab4d63f675f44b200" }
